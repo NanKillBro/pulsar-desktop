@@ -526,6 +526,18 @@ function mock<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 			return Promise.resolve('na' as unknown as T);
 		case 'open_screen_permission_settings':
 			return Promise.resolve(undefined as unknown as T);
+		case 'linux_capture_status':
+		case 'enable_kms_capture':
+			return Promise.resolve({
+				wayland: false,
+				wlroots_available: false,
+				wlroots_ext: false,
+				wlroots_legacy: false,
+				kms_helper_path: null,
+				kms_cap_sys_admin: false,
+				kms_available: false,
+				kms_connectors: []
+			} as unknown as T);
 		case 'local_ls':
 			// Deterministic sample listing so the file panel is browsable in the
 			// browser preview (dirs first, alphabetical — like the real command).

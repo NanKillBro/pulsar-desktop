@@ -252,6 +252,64 @@ pub(crate) async fn set_stream_settings(
 	Ok(())
 }
 
+/// Probe Linux native capture backend availability (wlroots protocols + KMS helper capability).
+#[tauri::command]
+pub(crate) async fn linux_capture_status() -> pulsar_linux_capture::LinuxCaptureStatus {
+	tokio::task::spawn_blocking(|| {
+		#[cfg(target_os = "linux")]
+		let is_wl = pulsar_core::capture::is_wayland();
+		#[cfg(not(target_os = "linux"))]
+		let is_wl = false;
+		pulsar_linux_capture::probe_status(is_wl)
+	})
+	.await
+	.unwrap_or_default()
+}
+
+/// Grant `cap_sys_admin+ep` to `pulsar-kms-helper` via `pkexec setcap` (invoked only on explicit
+/// user click in Settings -> Display -> Capture backend).
+#[tauri::command]
+pub(crate) async fn enable_kms_capture() -> Result<pulsar_linux_capture::LinuxCaptureStatus, String> {
+	#[cfg(not(target_os = "linux"))]
+	{
+		Err("KMS capture is Linux-only".into())
+	}
+	#[cfg(target_os = "linux")]
+	{
+		tokio::task::spawn_blocking(|| {
+			let helper = pulsar_linux_capture::kms::find_kms_helper()
+				.ok_or_else(|| "pulsar-kms-helper binary not found".to_string())?;
+			let helper_str = helper
+				.to_str()
+				.ok_or_else(|| "invalid helper path".to_string())?;
+			let out = std::process::Command::new("pkexec")
+				.args(["setcap", "cap_sys_admin+ep", helper_str])
+				.output()
+				.map_err(|e| format!("failed to launch pkexec: {e}"))?;
+			if !out.status.success() {
+				let code = out.status.code().unwrap_or(-1);
+				return match code {
+					126 => Err("cancelled".into()),
+					127 => Err("authorization denied".into()),
+					_ => {
+						let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+						Err(if stderr.is_empty() {
+							format!("setcap failed (exit {code})")
+						} else {
+							stderr
+						})
+					}
+				};
+			}
+			Ok(pulsar_linux_capture::probe_status(
+				pulsar_core::capture::is_wayland(),
+			))
+		})
+		.await
+		.map_err(|e| format!("task join error: {e}"))?
+	}
+}
+
 /// The one-time password a client must enter to connect to this host (empty until
 /// online, while unattended access is enabled, or while the one-time password is off).
 #[tauri::command]

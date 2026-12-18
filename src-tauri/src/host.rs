@@ -333,6 +333,8 @@ struct SessionCleanupGuard {
 	fwd_slot: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 	#[cfg(target_os = "linux")]
 	cap_slot: Arc<Mutex<Option<pulsar_core::capture::WaylandCapture>>>,
+	#[cfg(target_os = "linux")]
+	linux_cap_slot: Arc<Mutex<Option<pulsar_linux_capture::LinuxCapture>>>,
 	/// The in-process libav encode (Linux X11 hosts), stopped with the session.
 	#[cfg(target_os = "linux")]
 	libav_slot: Arc<Mutex<Option<libav::LibavHost>>>,
@@ -454,6 +456,9 @@ impl Drop for SessionCleanupGuard {
 			}
 			if let Some(cap) = self.cap_slot.lock().unwrap().take() {
 				let _ = tokio::spawn(cap.stop());
+			}
+			if let Some(lcap) = self.linux_cap_slot.lock().unwrap().take() {
+				std::thread::spawn(move || lcap.stop());
 			}
 		}
 		// Release per-session redirect ownership; idempotent if already released
@@ -1321,6 +1326,9 @@ pub(crate) async fn bring_online(
 				#[cfg(target_os = "linux")]
 				let cap_slot: Arc<Mutex<Option<pulsar_core::capture::WaylandCapture>>> =
 					Arc::new(Mutex::new(None));
+				#[cfg(target_os = "linux")]
+				let linux_cap_slot: Arc<Mutex<Option<pulsar_linux_capture::LinuxCapture>>> =
+					Arc::new(Mutex::new(None));
 				// The in-process libav encode for X11 hosts (adaptive streaming decision 1):
 				// bitrate + recovery apply live, keyframes are forced on request — no restart.
 				#[cfg(target_os = "linux")]
@@ -1736,6 +1744,8 @@ pub(crate) async fn bring_online(
 					wayland_pick.clone(),
 					#[cfg(target_os = "linux")]
 					cap_slot.clone(),
+					#[cfg(target_os = "linux")]
+					linux_cap_slot.clone(),
 					#[cfg(target_os = "linux")]
 					libav_slot.clone(),
 					#[cfg(target_os = "linux")]
@@ -2727,6 +2737,8 @@ pub(crate) async fn bring_online(
 					#[cfg(target_os = "linux")]
 					let wl_cap = cap_slot.clone();
 					#[cfg(target_os = "linux")]
+					let linux_cap = linux_cap_slot.clone();
+					#[cfg(target_os = "linux")]
 					let libav_kf = libav_slot.clone();
 					// ffmpeg-fallback keyframe recovery for the MediaNack([0]) sentinel below:
 					// last_req_store is Some only on the ffmpeg path (native sessions clear it and
@@ -2758,6 +2770,10 @@ pub(crate) async fn bring_online(
 							// live engine (a dead one is restarted by the request below).
 							#[cfg(target_os = "linux")]
 							if let Some(c) = wl_cap.lock().unwrap().as_ref() {
+								idr_live |= c.request_keyframe();
+							}
+							#[cfg(target_os = "linux")]
+							if let Some(c) = linux_cap.lock().unwrap().as_ref() {
 								idr_live |= c.request_keyframe();
 							}
 							#[cfg(target_os = "linux")]
@@ -3053,6 +3069,8 @@ pub(crate) async fn bring_online(
 					#[cfg(target_os = "linux")]
 					cap_slot: cap_slot.clone(),
 					#[cfg(target_os = "linux")]
+					linux_cap_slot: linux_cap_slot.clone(),
+					#[cfg(target_os = "linux")]
 					libav_slot: libav_slot.clone(),
 					#[cfg(target_os = "linux")]
 					cap_gen: cap_gen.clone(),
@@ -3146,6 +3164,10 @@ pub(crate) async fn bring_online(
 					let cap = cap_slot.lock().unwrap().take();
 					if let Some(cap) = cap {
 						cap.stop().await;
+					}
+					let lcap = linux_cap_slot.lock().unwrap().take();
+					if let Some(lcap) = lcap {
+						let _ = tokio::task::spawn_blocking(move || lcap.stop()).await;
 					}
 				}
 				// Tell the UI "disconnected" (carrying this session's sid) when we actually

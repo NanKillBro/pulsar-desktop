@@ -339,6 +339,30 @@ export const api = {
 	localCaps: () => invoke<LocalCaps | null>('local_caps'),
 	/** Hardware encoders ffmpeg reports as available on this machine. */
 	availableEncoders: () => invoke<string[]>('available_encoders'),
+	/** Linux native capture backend probe (wlroots protocols + KMS helper capability). */
+	linuxCaptureStatus: () =>
+		invoke<{
+			wayland: boolean;
+			wlroots_available: boolean;
+			wlroots_ext: boolean;
+			wlroots_legacy: boolean;
+			kms_helper_path: string | null;
+			kms_cap_sys_admin: boolean;
+			kms_available: boolean;
+			kms_connectors: string[];
+		}>('linux_capture_status'),
+	/** Grant `cap_sys_admin+ep` to `pulsar-kms-helper` via `pkexec setcap`. */
+	enableKmsCapture: () =>
+		invoke<{
+			wayland: boolean;
+			wlroots_available: boolean;
+			wlroots_ext: boolean;
+			wlroots_legacy: boolean;
+			kms_helper_path: string | null;
+			kms_cap_sys_admin: boolean;
+			kms_available: boolean;
+			kms_connectors: string[];
+		}>('enable_kms_capture'),
 	/** Audio capture devices this host can record from (for the Settings dropdown).
 	 * Can change at runtime (USB unplug), so the Settings screen re-queries on mount
 	 * and polls periodically. Windows = DirectShow device names; Linux = pactl

@@ -69,9 +69,10 @@ build() {
   root="$(_src_root)"
   cd "${root}"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
-  cargo build --release -p pulsar-render
+  cargo build --release -p pulsar-render -p pulsar-kms-helper
   mkdir -p src-tauri/resources
   cp "${CARGO_TARGET_DIR}/release/pulsar-render" src-tauri/resources/pulsar-render
+  cp "${CARGO_TARGET_DIR}/release/pulsar-kms-helper" src-tauri/resources/pulsar-kms-helper
   ln -sf /usr/bin/ffmpeg src-tauri/resources/ffmpeg
   bun x tauri build --no-bundle
 }
@@ -85,6 +86,8 @@ package() {
   install -Dm755 "${target_dir}/release/pulsar" "${pkgdir}/usr/bin/pulsar"
   install -Dm755 "${target_dir}/release/pulsar-render" \
     "${pkgdir}/usr/lib/Pulsar/resources/pulsar-render"
+  install -Dm755 "${target_dir}/release/pulsar-kms-helper" \
+    "${pkgdir}/usr/lib/Pulsar/resources/pulsar-kms-helper"
   ln -s /usr/bin/ffmpeg "${pkgdir}/usr/lib/Pulsar/resources/ffmpeg"
   if [ -x "${target_dir}/release/pulsar-vidsink" ]; then
     install -Dm755 "${target_dir}/release/pulsar-vidsink" \

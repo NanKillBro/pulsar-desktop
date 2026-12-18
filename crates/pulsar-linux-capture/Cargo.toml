@@ -1,0 +1,27 @@
+[package]
+name = "pulsar-linux-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Linux Wayland wlroots (ext-image-copy-capture / wlr-screencopy) and DRM/KMS zero-copy GStreamer appsrc capture."
+publish = false
+
+[dependencies]
+tracing.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pulsar-kms-helper = { path = "../pulsar-kms-helper" }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-allocators = { version = "0.25", features = ["v1_24"] }
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libloading = "0.9"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json.workspace = true

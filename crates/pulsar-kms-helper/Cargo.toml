@@ -1,0 +1,21 @@
+[package]
+name = "pulsar-kms-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Minimal privileged DRM/KMS scanout DMA-BUF helper and IPC protocol for Pulsar Linux capture."
+publish = false
+
+[lib]
+name = "pulsar_kms_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pulsar-kms-helper"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.9"

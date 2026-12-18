@@ -2392,6 +2392,7 @@ pub(super) fn make_on_stream(
 	// (per session, beside `restore_token`).
 	#[cfg(target_os = "linux")] wayland_pick: Arc<Mutex<crate::process::WaylandPick>>,
 	#[cfg(target_os = "linux")] cap_slot: Arc<Mutex<Option<pulsar_core::capture::WaylandCapture>>>,
+	#[cfg(target_os = "linux")] linux_cap_slot: Arc<Mutex<Option<pulsar_linux_capture::LinuxCapture>>>,
 	#[cfg(target_os = "linux")] libav_slot: Arc<Mutex<Option<super::libav::LibavHost>>>,
 	#[cfg(target_os = "linux")] cap_gen: Arc<std::sync::atomic::AtomicU64>,
 	// Records the latest StreamReq so the host-side display-mode watcher can re-issue it to
@@ -2621,6 +2622,40 @@ pub(super) fn make_on_stream(
 		// renegotiates its size on a mode change itself (not verified on hardware).
 		#[cfg(target_os = "linux")]
 		if (pulsar_core::capture::is_wayland() && !super::mock_capture()) {
+			// Native Linux capture (wlroots / KMS) live restream fast path.
+			{
+				let lslot = linux_cap_slot.lock().unwrap();
+				if let (Some(lcap), Some(prev)) =
+					(lslot.as_ref().filter(|c| !forced && c.is_alive()), last_wl_req.as_ref())
+				{
+					let wl_window = matches!(
+						super::window_src::current_target(req.window_hwnd.or_else(|| *launched_hwnd.lock().unwrap())),
+						Some(super::window_src::Target::Portal)
+					);
+					let mut probe = prev.clone();
+					probe.bitrate_kbps = req.bitrate_kbps;
+					probe.loss_recovery = req.loss_recovery;
+					if !wl_window {
+						probe.width = req.width;
+						probe.height = req.height;
+						probe.fps = req.fps;
+					}
+					if probe == req {
+						let applied = if req.bitrate_kbps > 0 { lcap.set_bitrate(req.bitrate_kbps) } else { false };
+						lcap.set_short_gop(req.loss_recovery.is_active());
+						last_wl_req = Some(req.clone());
+						refresh_last_req(&last_req_store, &req);
+						tracing::info!(
+							backend = lcap.backend().label(),
+							bitrate_kbps = req.bitrate_kbps,
+							applied,
+							recovery = ?req.loss_recovery,
+							"wayland native capture restream applied live"
+						);
+						return;
+					}
+				}
+			}
 			let slot = cap_slot.lock().unwrap();
 			if let (Some(cap), Some(prev)) = (slot.as_ref().filter(|c| !forced && c.is_alive()), last_wl_req.as_ref()) {
 				let wl_window = matches!(
@@ -3176,6 +3211,23 @@ pub(super) fn make_on_stream(
 			let system_gst = crate::process::gst_on_system(genc, gcodec);
 			let restore_token = token_slot;
 			let cap_slot = cap_slot.clone();
+			let linux_cap_slot = linux_cap_slot.clone();
+			let cap_pref = pulsar_linux_capture::CaptureBackendPref::resolve(&cfg.capture);
+			let connector_name = pulsar_core::displays::list()
+				.get(req.display_idx as usize)
+				.map(|d| d.name.clone())
+				.filter(|n| !n.is_empty());
+			let use_va_zero_copy = genc == pipeline::gst::GstEncoder::Va && !system_gst;
+			let vaapi_render_node = Some(cfg.vaapi_device.clone());
+			let req_cursor_external = req.cursor_external;
+			let base_stats_prefix = format!(
+				"{} · {} · {} · {} {}",
+				vcodec_label(gcodec),
+				genc.label(),
+				fps_part,
+				(bitrate as f32 / 1000.0).round() as u32,
+				crate::i18n::wire("stream.mbitTarget")
+			);
 			// This (re-)stream's generation: capture::start can sit in the portal
 			// dialog for seconds; teardown and any newer re-stream bump the counter,
 			// telling a stale task to discard its fresh capture (see go_online).
@@ -3202,6 +3254,116 @@ pub(super) fn make_on_stream(
 				let prev = cap_slot.lock().unwrap().take();
 				if let Some(p) = prev {
 					p.stop().await;
+				}
+				let prev_linux = linux_cap_slot.lock().unwrap().take();
+				if let Some(p) = prev_linux {
+					let _ = tokio::task::spawn_blocking(move || p.stop()).await;
+				}
+				// Native Wayland capture (wlroots ext-image-copy-capture / zwlr-screencopy -> KMS)
+				// for full-screen casts. Falls through cleanly to XDG ScreenCast Portal on failure
+				// or when Portal is explicitly requested.
+				if !wl_window && cap_pref != pulsar_linux_capture::CaptureBackendPref::Portal {
+					let start_params = pulsar_linux_capture::StartParams {
+						pref: cap_pref,
+						display_idx: requested_idx,
+						connector_name,
+						cursor_external: req_cursor_external,
+						fps,
+						scale_size: None,
+						encoder_fragment: fragment.clone(),
+						use_va_zero_copy,
+						render_node: vaapi_render_node,
+						dest_host: ip.clone(),
+						dest_port: port,
+					};
+					let cursor_tx = stats_task.clone();
+					let cursor_cb: pulsar_linux_capture::CursorEventFn = Box::new(move |ev| {
+						let msg = match ev {
+							pulsar_linux_capture::CursorEvent::Pos { x, y } => DataMsg::CursorPos { x, y },
+							pulsar_linux_capture::CursorEvent::Shape { w, h, hot_x, hot_y, rgba_png } => {
+								DataMsg::CursorShape { w, h, hot_x, hot_y, rgba_png }
+							}
+							pulsar_linux_capture::CursorEvent::Hidden => DataMsg::CursorHidden,
+						};
+						let _ = cursor_tx.try_send(msg);
+					});
+					let meter_tx = stats_task.clone();
+					let meter_label = base_stats_prefix.clone();
+					let encode_cb: pulsar_linux_capture::gst_pipe::EncodeMsFn = Box::new(move |ms| {
+						let _ = meter_tx.try_send(DataMsg::Stats(format!(
+							"{meter_label} · {ms:.1} {}",
+							crate::i18n::wire("stream.msEncode")
+						)));
+					});
+					let native_res = tokio::task::spawn_blocking(move || {
+						pulsar_linux_capture::LinuxCapture::start(
+							start_params,
+							Some(cursor_cb),
+							Some(encode_cb),
+						)
+					})
+					.await;
+					match native_res {
+						Ok(Ok(lcap)) => {
+							let backend_label = lcap.backend().label();
+							let stale = {
+								let mut lslot = linux_cap_slot.lock().unwrap();
+								if cap_gen.load(Ordering::SeqCst) == gen {
+									*lslot = Some(lcap);
+									None
+								} else {
+									Some(lcap)
+								}
+							};
+							if let Some(c) = stale {
+								let _ = tokio::task::spawn_blocking(move || c.stop()).await;
+								return;
+							}
+							let _ = stats_task.try_send(DataMsg::Stats(format!(
+								"{base_stats_prefix} · {backend_label}"
+							)));
+							let _ = app_h_task.emit(
+								"session",
+								SessionEvent {
+									kind: "stream".into(),
+									peer: peer.clone(),
+									sid,
+									detail: format!("Wayland ({backend_label}) · ekran + kontrol"),
+								},
+							);
+							loop {
+								tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+								if cap_gen.load(Ordering::SeqCst) != gen {
+									return;
+								}
+								let alive = linux_cap_slot.lock().unwrap().as_ref().map(|c| c.is_alive());
+								match alive {
+									Some(true) => continue,
+									None => return,
+									Some(false) => break,
+								}
+							}
+							tracing::error!(backend = backend_label, "native Linux capture pipeline died mid-stream");
+							let msg = crate::i18n::wire("host.captureStopped").to_string();
+							let _ = stats_task.try_send(DataMsg::Stats(format!("!{msg}")));
+							let _ = app_h_task.emit(
+								"session",
+								SessionEvent {
+									kind: "stream".into(),
+									peer,
+									sid,
+									detail: msg,
+								},
+							);
+							return;
+						}
+						Ok(Err(e)) => {
+							tracing::warn!(err = %e, ?cap_pref, "native Linux capture unavailable — falling back to XDG Portal");
+						}
+						Err(e) => {
+							tracing::warn!(err = %e, "native Linux capture start task panicked — falling back to XDG Portal");
+						}
+					}
 				}
 				// The portal screen-picker inside capture::start can stay open for
 				// seconds. If the session tears down meanwhile (both the disconnect

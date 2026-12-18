@@ -14,6 +14,7 @@ node_modules
 /src-tauri/resources/ffplay.exe
 /src-tauri/resources/pulsar-render
 /src-tauri/resources/pulsar-render.exe
+/src-tauri/resources/pulsar-kms-helper
 /src-tauri/resources/pulsar-update.exe
 /src-tauri/resources/pulsar-sysagent.exe
 

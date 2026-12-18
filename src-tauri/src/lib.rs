@@ -154,9 +154,9 @@ pub(crate) use process::no_window;
 use auth::{disconnect_all_peers, disconnect_peer, respond_request, submit_password};
 use avatar::{avatar_preview, device_host_name, device_user_name, self_avatar};
 use commands::{
-	auto_connect_target, available_encoders, connect, controllers, default_ui_hwaccel, force_ac,
+	auto_connect_target, available_encoders, connect, controllers, default_ui_hwaccel, enable_kms_capture, force_ac,
 	forget_peer, gamepad_nav_start, gamepad_nav_stop, get_config, lan_devices, launch_remote_game,
-	list_audio_sources, list_remote_games, list_remote_sources, coop_status, open_coop_dir, local_ip, log_dir_path, new_password, node_port,
+	linux_capture_status, list_audio_sources, list_remote_games, list_remote_sources, coop_status, open_coop_dir, local_ip, log_dir_path, new_password, node_port,
 	open_log_dir, publish_games, run_command, scan_folder, self_update_possible, session_password,
 	set_config, set_controller_emulation, set_controller_order, set_controller_rumble, set_ds5_headset_volume, set_ds5_settings,
 	set_disabled_controllers, set_host_serving, set_language, set_pad_background, set_client_awake, set_pad_wake, set_stream_settings, set_tray,
@@ -912,6 +912,8 @@ pub fn run() {
 			open_coop_dir,
 			launch_remote_game,
 			available_encoders,
+			linux_capture_status,
+			enable_kms_capture,
 			list_audio_sources,
 			set_stream_settings,
 			set_tray,

@@ -13,6 +13,8 @@ post_install() {
       sysctl -q -w "$k=16777216" >/dev/null 2>&1 || true
     fi
   done
+  echo ">>> Optional: enable direct DRM/KMS capture via Settings -> Display -> Enable KMS,"
+  echo "    or run: sudo setcap cap_sys_admin+ep /usr/lib/Pulsar/resources/pulsar-kms-helper"
 }
 
 post_upgrade() {

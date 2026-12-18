@@ -1435,6 +1435,7 @@
 				fps: gameStore.host.fps,
 				bitrate_kbps: gameStore.host.bitrate * 1000,
 				encoder: ui.encoder,
+				capture: ui.capture ?? 'auto',
 				hdr: ui.hdr,
 				hdr_suggest: ui.hdrSuggest !== false,
 				virtual_monitor: ui.virtualMonitor === true

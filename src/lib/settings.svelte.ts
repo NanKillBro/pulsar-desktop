@@ -91,6 +91,8 @@ export type Encoder =
 	| 'rkmpp'
 	| 'software';
 
+export type LinuxCaptureBackend = 'auto' | 'wlroots' | 'kms' | 'portal';
+
 /** One game's own stream picks: `res` 'default' / a preset / "WxH", `fps` and `bitrate`
  *  (Mbit) 0 = the global pick. */
 export type GameStream = { res: string; fps: number; bitrate: number };
@@ -123,6 +125,8 @@ export interface UiSettings {
 	codec: VideoCodec;
 	/** Host-side hardware encoder. */
 	encoder: Encoder;
+	/** Linux Wayland host screen capture backend ('auto' | 'wlroots' | 'kms' | 'portal'). */
+	capture: LinuxCaptureBackend;
 	/** Audio quality asked of the host (Settings + session menu). */
 	audioQuality: AudioQuality;
 	/** Relative-mouse sensitivity (games that grabbed the mouse); 1 = the mouse's own speed. */
@@ -356,6 +360,7 @@ const DEFAULTS: UiSettings = {
 	gameStream: {},
 	codec: 'auto',
 	encoder: 'auto',
+	capture: 'auto',
 	audioQuality: 'auto',
 	mouseSens: 1,
 	pointerFree: false,

@@ -10,6 +10,8 @@ resolver = "2"
 members = [
   "crates/pulsar-render",
   "crates/pulsar-capture",
+  "crates/pulsar-kms-helper",
+  "crates/pulsar-linux-capture",
   "crates/pulsar-setup",
   "crates/pulsar-sysagent",
   "crates/pulsar-macinput",

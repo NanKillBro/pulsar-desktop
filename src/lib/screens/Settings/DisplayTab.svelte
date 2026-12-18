@@ -11,6 +11,7 @@
 		type VideoCodec,
 		type AudioQuality,
 		type Encoder,
+		type LinuxCaptureBackend,
 		RINGTONES,
 		type Ringtone
 	} from '#lib/settings.svelte.js';
@@ -53,8 +54,23 @@
 
 	// Same-host co-op component (ProtoInput) status, refreshed when the tab opens.
 	let coop = $state<{ supported: boolean; installed: boolean; dir: string; missing: string[] } | null>(null);
+	let linuxCap = $state<Awaited<ReturnType<typeof api.linuxCaptureStatus>> | null>(null);
+	let kmsBusy = $state(false);
+	let kmsErr = $state('');
+	async function enableKms() {
+		kmsBusy = true;
+		kmsErr = '';
+		try {
+			linuxCap = await api.enableKmsCapture();
+		} catch (e) {
+			kmsErr = String(e);
+		} finally {
+			kmsBusy = false;
+		}
+	}
 	onMount(() => {
 		api.coopStatus().then((s) => (coop = s)).catch(() => {});
+		api.linuxCaptureStatus().then((s) => (linuxCap = s)).catch(() => {});
 	});
 
 	let {
@@ -420,6 +436,41 @@
 		{t('settings.detected', {
 			list: detected.filter((d) => d !== 'software').join(', ') || t('settings.detectedNone')
 		})}
+	</div>
+{/if}
+{#if linuxCap?.wayland}
+	<div class="srow">
+		<div class="st">
+			<b>{t('settings.captureBackend')}</b>
+			<span>{t('settings.captureBackendDesc')}</span>
+			<span class="mono coopst" class:ok={linuxCap.wlroots_available || linuxCap.kms_available}>
+				wlroots: {linuxCap.wlroots_ext ? 'ext-capture' : linuxCap.wlroots_legacy ? 'screencopy' : t('settings.notAvailable')}
+				· KMS: {linuxCap.kms_available ? t('settings.captureKmsReady') : linuxCap.kms_helper_path ? t('settings.captureKmsNeedsCap') : t('settings.notAvailable')}
+				{#if linuxCap.kms_helper_path && !linuxCap.kms_cap_sys_admin}
+					<button class="linkbtn" disabled={kmsBusy} onclick={enableKms}>
+						{kmsBusy ? '…' : t('settings.captureEnableKms')}
+					</button>
+				{/if}
+			</span>
+			{#if kmsErr}
+				<span class="mono coopst">{kmsErr}</span>
+			{/if}
+		</div>
+		<select
+			class="select"
+			aria-label={t('settings.captureBackend')}
+			value={ui.capture ?? 'auto'}
+			onchange={(e) => { ui.capture = e.currentTarget.value as LinuxCaptureBackend; saveUi(); }}
+		>
+			<option value="auto">{t('settings.captureAuto')}</option>
+			<option value="wlroots" disabled={!linuxCap.wlroots_available}>
+				wlroots (DMA-BUF){linuxCap.wlroots_available ? '' : ` — ${t('settings.notAvailable')}`}
+			</option>
+			<option value="kms" disabled={!linuxCap.kms_available}>
+				KMS (DRM){linuxCap.kms_available ? '' : ` — ${t('settings.notAvailable')}`}
+			</option>
+			<option value="portal">XDG Portal (PipeWire)</option>
+		</select>
 	</div>
 {/if}
 {#if coop?.supported}
