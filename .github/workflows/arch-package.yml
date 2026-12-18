@@ -1,0 +1,161 @@
+name: Build Arch Linux Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Optional upstream PulsarDesk tag to build (e.g. v0.45.0 or 'latest'). Leave empty to build this fork's current branch."
+        required: false
+        default: ""
+        type: string
+      version:
+        description: "Optional version override (e.g. 0.45.0). Leave empty to auto-detect."
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "Publish a GitHub Release with the .pkg.tar.zst attached"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  arch-x86_64:
+    name: Arch Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Optionally checkout upstream tag
+        id: resolve
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ -n "$UPSTREAM_TAG" ]; then
+            if [ "$UPSTREAM_TAG" = "latest" ]; then
+              TAG=$(curl -fsSL https://api.github.com/repos/PulsarDesk/pulsar-desktop/releases/latest \
+                | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+              if [ -z "$TAG" ]; then
+                echo "Failed to resolve latest upstream tag" >&2
+                exit 1
+              fi
+            else
+              TAG="$UPSTREAM_TAG"
+            fi
+            echo "Fetching upstream tag ${TAG} from PulsarDesk/pulsar-desktop..."
+            git remote add upstream https://github.com/PulsarDesk/pulsar-desktop.git 2>/dev/null || true
+            git fetch --depth 1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+            # Keep our packaging/arch scripts while checking out upstream source
+            cp -a packaging/arch /tmp/arch-packaging
+            git checkout --force "tags/${TAG}"
+            mkdir -p packaging
+            rm -rf packaging/arch
+            cp -a /tmp/arch-packaging packaging/arch
+          fi
+
+          # Resolve APP_VERSION (semver) and PKGVER (Arch-safe, no hyphens)
+          if [ -n "$VERSION_INPUT" ]; then
+            APP_VER="${VERSION_INPUT#v}"
+          elif [ -n "$TAG" ]; then
+            APP_VER="${TAG#v}"
+          else
+            EXACT_TAG=$(git describe --tags --exact-match 2>/dev/null || true)
+            if [ -n "$EXACT_TAG" ]; then
+              APP_VER="${EXACT_TAG#v}"
+            else
+              LATEST_UP=$(curl -fsSL https://api.github.com/repos/PulsarDesk/pulsar-desktop/releases/latest \
+                | sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' | head -n1 || true)
+              APP_VER="${LATEST_UP:-0.1.0}"
+            fi
+          fi
+
+          # Arch pkgver cannot contain hyphens
+          PKGVER="${APP_VER//-/_}"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "pkgver=${PKGVER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=arch-v${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "Building Pulsar v${APP_VER} (Arch pkgver=${PKGVER}, commit=${SHORT_SHA})"
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arch-cache/cargo/registry/index
+            ~/.arch-cache/cargo/registry/cache
+            ~/.arch-cache/cargo/git/db
+            ~/.arch-cache/target
+          key: arch-x86_64-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            arch-x86_64-cargo-
+
+      - name: Build Arch Linux package in container
+        run: |
+          mkdir -p "$HOME/.arch-cache/cargo" "$HOME/.arch-cache/target" "$PWD/dist-arch"
+          chmod +x packaging/arch/ci-build.sh
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$HOME/.arch-cache:/cache" \
+            -v "$PWD/dist-arch:/out" \
+            -e "PULSAR_PKGVER=${{ steps.resolve.outputs.pkgver }}" \
+            -e "PULSAR_APP_VERSION=${{ steps.resolve.outputs.app_version }}" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            archlinux:base-devel \
+            bash /work/packaging/arch/ci-build.sh
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulsar-desktop-arch-x86_64-${{ steps.resolve.outputs.pkgver }}
+          path: |
+            dist-arch/pulsar-desktop-*.pkg.tar.*
+            dist-arch/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.create_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.release_tag }}
+          APP_VER: ${{ steps.resolve.outputs.app_version }}
+          SHORT_SHA: ${{ steps.resolve.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          PKG="$(ls -1t dist-arch/pulsar-desktop-*.pkg.tar.* | head -n1)"
+          NOTES=$(cat <<EOF
+          Native Arch Linux / CachyOS package for Pulsar Desktop **v${APP_VER}** (commit \`${SHORT_SHA}\`).
+
+          Built cleanly against Arch's system GStreamer (\`vapostproc\` GPU zero-copy on Wayland), FFmpeg, mpv, and WebKit2GTK-4.1.
+
+          ### Install
+          \`\`\`bash
+          sudo pacman -U $(basename "$PKG")
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PKG" dist-arch/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$PKG" dist-arch/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "Pulsar Desktop v${APP_VER} (Arch Linux)" \
+              --notes "$NOTES"
+          fi

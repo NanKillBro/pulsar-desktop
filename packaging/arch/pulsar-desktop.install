@@ -1,0 +1,20 @@
+post_install() {
+  getent group pulsar-vhci >/dev/null 2>&1 || groupadd --system pulsar-vhci 2>/dev/null || true
+  modprobe uinput 2>/dev/null || true
+  modprobe vhci-hcd 2>/dev/null || true
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules 2>/dev/null || true
+    udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change 2>/dev/null || true
+    udevadm trigger --subsystem-match=hidraw --action=change 2>/dev/null || true
+  fi
+  for k in net.core.rmem_max net.core.wmem_max; do
+    cur=$(sysctl -n "$k" 2>/dev/null) || continue
+    if [ "${cur:-0}" -lt 16777216 ] 2>/dev/null; then
+      sysctl -q -w "$k=16777216" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+post_upgrade() {
+  post_install
+}

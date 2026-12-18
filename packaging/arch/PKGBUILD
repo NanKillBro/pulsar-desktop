@@ -1,0 +1,124 @@
+# Maintainer: NanKillBro (Arch Linux / CachyOS native build)
+pkgname=pulsar-desktop
+pkgver=${PULSAR_PKGVER:-0.44.0}
+pkgrel=1
+pkgdesc="Pulsar remote desktop & game streaming app (native Arch Linux build with system GStreamer)"
+arch=('x86_64')
+url="https://github.com/PulsarDesk/pulsar-desktop"
+license=('GPL-3.0-or-later')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'gst-plugins-bad'
+  'gst-plugin-pipewire'
+  'gst-plugin-va'
+  'ffmpeg'
+  'mpv'
+  'libayatana-appindicator'
+  'libxkbcommon'
+  'libx11'
+  'libxfixes'
+  'libxi'
+  'libglvnd'
+  'systemd-libs'
+  'dbus'
+  'pipewire'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'cmake'
+  'clang'
+  'pkgconf'
+  'git'
+)
+options=('!debug' '!lto')
+install=pulsar-desktop.install
+
+# When PULSAR_SRC_DIR is set (CI / local checkout), build from that directory
+# instead of cloning from GitHub.
+if [ -n "${PULSAR_SRC_DIR:-}" ]; then
+  source=()
+  sha256sums=()
+else
+  source=("${pkgname}-${pkgver}::git+https://github.com/PulsarDesk/pulsar-desktop.git#tag=v${pkgver}")
+  sha256sums=('SKIP')
+fi
+
+_src_root() {
+  if [ -n "${PULSAR_SRC_DIR:-}" ]; then
+    echo "${PULSAR_SRC_DIR}"
+  else
+    echo "${srcdir}/${pkgname}-${pkgver}"
+  fi
+}
+
+prepare() {
+  local root
+  root="$(_src_root)"
+  cd "${root}"
+  bun install --frozen-lockfile
+  bun scripts/bump-version.mjs "${PULSAR_APP_VERSION:-${pkgver}}"
+}
+
+build() {
+  local root
+  root="$(_src_root)"
+  cd "${root}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  cargo build --release -p pulsar-render
+  mkdir -p src-tauri/resources
+  cp "${CARGO_TARGET_DIR}/release/pulsar-render" src-tauri/resources/pulsar-render
+  ln -sf /usr/bin/ffmpeg src-tauri/resources/ffmpeg
+  bun x tauri build --no-bundle
+}
+
+package() {
+  local root target_dir
+  root="$(_src_root)"
+  target_dir="${CARGO_TARGET_DIR:-${srcdir}/target}"
+  cd "${root}"
+
+  install -Dm755 "${target_dir}/release/pulsar" "${pkgdir}/usr/bin/pulsar"
+  install -Dm755 "${target_dir}/release/pulsar-render" \
+    "${pkgdir}/usr/lib/Pulsar/resources/pulsar-render"
+  ln -s /usr/bin/ffmpeg "${pkgdir}/usr/lib/Pulsar/resources/ffmpeg"
+  if [ -x "${target_dir}/release/pulsar-vidsink" ]; then
+    install -Dm755 "${target_dir}/release/pulsar-vidsink" \
+      "${pkgdir}/usr/lib/Pulsar/resources/pulsar-vidsink"
+  fi
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/Pulsar.desktop" <<'EOF'
+[Desktop Entry]
+Categories=Network;RemoteAccess;
+Comment=Pulsar remote desktop and game streaming
+Exec=pulsar
+StartupWMClass=pulsar
+Icon=pulsar
+Name=Pulsar
+Terminal=false
+Type=Application
+EOF
+  install -Dm644 src-tauri/icons/32x32.png \
+    "${pkgdir}/usr/share/icons/hicolor/32x32/apps/pulsar.png"
+  install -Dm644 src-tauri/icons/128x128.png \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/pulsar.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png \
+    "${pkgdir}/usr/share/icons/hicolor/256x256@2/apps/pulsar.png"
+
+  install -Dm644 src-tauri/linux/70-pulsar-uinput.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/70-pulsar-uinput.rules"
+  install -Dm644 src-tauri/linux/70-pulsar-ds5.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/70-pulsar-ds5.rules"
+  install -Dm644 src-tauri/linux/70-pulsar-vhci.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/70-pulsar-vhci.rules"
+  install -Dm644 src-tauri/linux/modules-load-pulsar.conf \
+    "${pkgdir}/usr/lib/modules-load.d/pulsar.conf"
+  install -Dm644 src-tauri/linux/modprobe-pulsar.conf \
+    "${pkgdir}/usr/lib/modprobe.d/pulsar.conf"
+  install -Dm644 src-tauri/linux/sysctl-pulsar.conf \
+    "${pkgdir}/usr/lib/sysctl.d/10-pulsar.conf"
+}
