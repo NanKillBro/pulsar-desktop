@@ -351,16 +351,19 @@ fn run_kms_receiver(
 					})
 				})
 				.collect();
-			if let Err(e) = p.push_dmabuf(&DmabufFrame {
-				width: frame.width,
-				height: frame.height,
-				fourcc: frame.fourcc,
-				modifier: frame.modifier,
-				fds: raw_fds,
-				strides,
-				offsets,
-				sizes,
-			}) {
+			if let Err(e) = p.push_dmabuf_with_pts(
+				&DmabufFrame {
+					width: frame.width,
+					height: frame.height,
+					fourcc: frame.fourcc,
+					modifier: frame.modifier,
+					fds: raw_fds,
+					strides,
+					offsets,
+					sizes,
+				},
+				Some(frame.pts_ns),
+			) {
 				tracing::warn!(err = %e, "kms: push_dmabuf failed");
 				break;
 			}

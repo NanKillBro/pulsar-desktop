@@ -552,8 +552,10 @@ mod linux {
 		let primary_pid = primary_plane_id
 			.ok_or_else(|| format!("no primary DRM plane bound to CRTC {}", picked.crtc_id))?;
 
-		// Sleep cadence slightly faster than target_fps (with 5 Hz slack for 120.213 Hz panels).
-		let poll_interval = Duration::from_nanos(1_000_000_000u64 / (req.max_fps.max(1) as u64 + 5));
+		// Poll DRM plane fb_id at 2× target_fps (2..=8 ms) so sleep jitter never misses a
+		// 120.213 Hz page flip; we still only export/send when primary_fb or cursor changes.
+		let poll_interval = Duration::from_nanos(1_000_000_000u64 / (req.max_fps.max(1) as u64 * 2))
+			.clamp(Duration::from_millis(2), Duration::from_millis(8));
 		let always_send = std::env::var("PULSAR_KMS_ALWAYS_SEND").as_deref() == Ok("1");
 		let started = Instant::now();
 

@@ -143,6 +143,8 @@ struct PushState {
 	active_caps: Option<ActiveCapsKey>,
 	last_buf: Option<gst::Buffer>,
 	last_push_at: Option<Instant>,
+	pts_origin_ns: Option<u64>,
+	last_pts_ns: u64,
 	cursor: CachedCursor,
 }
 
@@ -225,6 +227,39 @@ fn adapt_encoder_fragment_for_node(fragment: &str, render_node: Option<&str>) ->
 	fragment.to_string()
 }
 
+/// Expand short 1 s `key-int-max=<fps>` in Pulsar's default GStreamer encoder fragments to an
+/// ~8.5–10 s safety GOP (`(fps * 10).min(1024)` — `1024` is the GStreamer `va*` encoder property
+/// ceiling) for in-process pipelines that already support live `request_keyframe()` on NACK and
+/// the 500 ms `short_gop` timer. Eliminates the 1 Hz ~21 ms IDR pacer stall on 120 Hz streams.
+pub(crate) fn expand_key_int_max(fragment: &str, fps: u32) -> String {
+	const VA_MAX_KEY_INT: u32 = 1024;
+	let target_gop = fps.max(1).saturating_mul(10).min(VA_MAX_KEY_INT);
+	let mut out = String::with_capacity(fragment.len() + 8);
+	let mut rest = fragment;
+	while let Some(pos) = rest.find("key-int-max=") {
+		out.push_str(&rest[..pos]);
+		let after_key = &rest[pos + "key-int-max=".len()..];
+		let num_len = after_key
+			.bytes()
+			.take_while(|b| b.is_ascii_digit())
+			.count();
+		if num_len > 0 {
+			if let Ok(val) = after_key[..num_len].parse::<u32>() {
+				let chosen = val.max(target_gop).min(VA_MAX_KEY_INT);
+				out.push_str(&format!("key-int-max={chosen}"));
+			} else {
+				out.push_str(&rest[pos..pos + "key-int-max=".len() + num_len]);
+			}
+			rest = &after_key[num_len..];
+		} else {
+			out.push_str("key-int-max=");
+			rest = after_key;
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
 /// Live in-process GStreamer `appsrc` pipeline handle.
 pub struct GstPipe {
 	pipeline: gst::Pipeline,
@@ -262,6 +297,7 @@ impl GstPipe {
 		} else {
 			cfg.encoder_fragment.clone()
 		};
+		let enc_frag = expand_key_int_max(&enc_frag, fps);
 
 		let scale_caps = match cfg.scale_size {
 			Some((w, h)) if w >= 16 && h >= 16 => format!(",width={},height={}", w & !1, h & !1),
@@ -280,17 +316,17 @@ impl GstPipe {
 		let desc = if cfg.use_va_zero_copy && cfg.cursor_composite {
 			let comp = va_element_for_node(render_node, "compositor");
 			format!(
-				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
 				 {comp} name=comp ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709{scale_caps} ! \
 				 {enc_frag} ! {sink_frag} \
-				 appsrc name=csrc is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				 appsrc name=csrc is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 comp.sink_1"
 			)
 		} else if cfg.use_va_zero_copy {
 			let postproc = va_element_for_node(render_node, "postproc");
 			format!(
-				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
 				 {postproc} ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709{scale_caps} ! \
 				 {enc_frag} ! {sink_frag}"
@@ -302,12 +338,12 @@ impl GstPipe {
 				" ! videoscale".into()
 			};
 			format!(
-				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
 				 compositor name=comp ! videoconvert n-threads=0{scale_el} ! \
 				 video/x-raw,format=NV12,colorimetry=bt709{scale_caps} ! \
 				 {enc_frag} ! {sink_frag} \
-				 appsrc name=csrc is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				 appsrc name=csrc is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 comp.sink_1"
 			)
 		} else {
@@ -317,7 +353,7 @@ impl GstPipe {
 				" ! videoscale".into()
 			};
 			format!(
-				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=2 ! \
+				"appsrc name=src is-live=true format=time do-timestamp=false block=false max-buffers=0 ! \
 				 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
 				 videoconvert n-threads=0{scale_el} ! video/x-raw,format=NV12,colorimetry=bt709{scale_caps} ! \
 				 {enc_frag} ! {sink_frag}"
@@ -426,6 +462,8 @@ impl GstPipe {
 			active_caps: None,
 			last_buf: None,
 			last_push_at: None,
+			pts_origin_ns: None,
+			last_pts_ns: 0,
 			cursor: CachedCursor {
 				visible: false,
 				x: 0,
@@ -529,7 +567,7 @@ impl GstPipe {
 				.is_some_and(|t| t.elapsed() >= Duration::from_millis(8));
 			if stale {
 				if let Some(last) = st.last_buf.clone() {
-					let _ = self.push_prepared_locked(&mut st, last);
+					let _ = self.push_prepared_locked(&mut st, last, None);
 				}
 			}
 		}
@@ -537,6 +575,15 @@ impl GstPipe {
 
 	/// Push a zero-copy DMA-BUF frame into the pipeline.
 	pub fn push_dmabuf(&self, frame: &DmabufFrame) -> Result<(), String> {
+		self.push_dmabuf_with_pts(frame, None)
+	}
+
+	/// Push a zero-copy DMA-BUF frame with an optional compositor presentation timestamp (ns).
+	pub fn push_dmabuf_with_pts(
+		&self,
+		frame: &DmabufFrame,
+		pts_hint_ns: Option<u64>,
+	) -> Result<(), String> {
 		if !self.is_alive() {
 			return Err("pipeline is not alive".into());
 		}
@@ -641,11 +688,20 @@ impl GstPipe {
 			self.src.set_caps(Some(&caps));
 			st.active_caps = Some(caps_key);
 		}
-		self.push_prepared_locked(&mut st, buf)
+		self.push_prepared_locked(&mut st, buf, pts_hint_ns)
 	}
 
 	/// Push a CPU-memory (`wl_shm` or linear fallback) frame into the pipeline.
 	pub fn push_shm(&self, frame: &ShmFrame<'_>) -> Result<(), String> {
+		self.push_shm_with_pts(frame, None)
+	}
+
+	/// Push a CPU-memory frame with an optional compositor presentation timestamp (ns).
+	pub fn push_shm_with_pts(
+		&self,
+		frame: &ShmFrame<'_>,
+		pts_hint_ns: Option<u64>,
+	) -> Result<(), String> {
 		if !self.is_alive() {
 			return Err("pipeline is not alive".into());
 		}
@@ -695,11 +751,23 @@ impl GstPipe {
 			self.src.set_caps(Some(&caps));
 			st.active_caps = Some(caps_key);
 		}
-		self.push_prepared_locked(&mut st, buf)
+		self.push_prepared_locked(&mut st, buf, pts_hint_ns)
 	}
 
-	fn push_prepared_locked(&self, st: &mut PushState, mut buf: gst::Buffer) -> Result<(), String> {
-		let pts = gst::ClockTime::from_nseconds(self.started_at.elapsed().as_nanos() as u64);
+	fn push_prepared_locked(
+		&self,
+		st: &mut PushState,
+		mut buf: gst::Buffer,
+		pts_hint_ns: Option<u64>,
+	) -> Result<(), String> {
+		let pts_ns = compute_monotonic_pts(
+			&mut st.pts_origin_ns,
+			&mut st.last_pts_ns,
+			pts_hint_ns,
+			st.last_push_at,
+			self.started_at.elapsed().as_nanos() as u64,
+		);
+		let pts = gst::ClockTime::from_nseconds(pts_ns);
 		let dur = gst::ClockTime::from_nseconds(1_000_000_000u64 / self.fps as u64);
 		{
 			let bm = buf.make_mut();
@@ -770,7 +838,7 @@ impl GstPipe {
 			.is_some_and(|t| t.elapsed() >= Duration::from_millis(15));
 		if idle {
 			if let Some(last) = st.last_buf.clone() {
-				let _ = self.push_prepared_locked(&mut st, last);
+				let _ = self.push_prepared_locked(&mut st, last, None);
 			}
 		}
 		ok
@@ -820,6 +888,42 @@ impl Drop for GstPipe {
 	fn drop(&mut self) {
 		self.shutdown_inner();
 	}
+}
+
+fn compute_monotonic_pts(
+	origin: &mut Option<u64>,
+	last_pts_ns: &mut u64,
+	hint_ns: Option<u64>,
+	last_push_at: Option<Instant>,
+	elapsed_ns: u64,
+) -> u64 {
+	let raw = match hint_ns {
+		Some(h) => match *origin {
+			None => {
+				*origin = Some(h);
+				0
+			}
+			Some(o) if h >= o => h - o,
+			Some(_) => {
+				// Compositor clock reset — fall back to monotonic advance.
+				*origin = Some(h);
+				last_pts_ns.saturating_add(1_000_000)
+			}
+		},
+		None => match last_push_at {
+			Some(prev) if origin.is_some() => {
+				last_pts_ns.saturating_add(prev.elapsed().as_nanos() as u64)
+			}
+			_ => elapsed_ns,
+		},
+	};
+	let pts = if *last_pts_ns == 0 && last_push_at.is_none() {
+		raw
+	} else {
+		raw.max(last_pts_ns.saturating_add(1))
+	};
+	*last_pts_ns = pts;
+	pts
 }
 
 fn build_dmabuf_caps(
@@ -920,6 +1024,37 @@ fn attach_encode_meter(enc: &gst::Element, frames: Arc<AtomicU64>, cb: Option<En
 mod tests {
 	use super::*;
 	use crate::drm_fourcc::DRM_FORMAT_XRGB8888;
+
+	#[test]
+	fn expands_short_gop_to_10s_safety_gop() {
+		let frag = "vah265lpenc name=venc rate-control=cbr bitrate=15136 key-int-max=120 b-frames=0 ! h265parse";
+		assert_eq!(
+			expand_key_int_max(frag, 120),
+			"vah265lpenc name=venc rate-control=cbr bitrate=15136 key-int-max=1024 b-frames=0 ! h265parse"
+		);
+		assert_eq!(
+			expand_key_int_max("vah265lpenc key-int-max=60", 60),
+			"vah265lpenc key-int-max=600"
+		);
+		// Values above GStreamer VA ceiling (1024) are clamped safely.
+		assert_eq!(
+			expand_key_int_max("vah265lpenc key-int-max=2400", 120),
+			"vah265lpenc key-int-max=1024"
+		);
+	}
+
+	#[test]
+	fn monotonic_pts_tracks_vblank_presentation_time() {
+		let mut origin = None;
+		let mut last = 0u64;
+		let base = 500_000_000_000u64;
+		let p0 = compute_monotonic_pts(&mut origin, &mut last, Some(base), None, 0);
+		let p1 = compute_monotonic_pts(&mut origin, &mut last, Some(base + 8_318_000), Some(Instant::now()), 9_000_000);
+		let p2 = compute_monotonic_pts(&mut origin, &mut last, Some(base + 16_636_000), Some(Instant::now()), 18_000_000);
+		assert_eq!(p0, 0);
+		assert_eq!(p1, 8_318_000);
+		assert_eq!(p2, 16_636_000);
+	}
 
 	#[test]
 	fn live_gst_shm_va_encode_and_static_idr_heal() {

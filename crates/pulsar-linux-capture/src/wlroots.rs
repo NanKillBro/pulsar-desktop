@@ -47,7 +47,9 @@ use crate::gst_pipe::{
 };
 use crate::ActiveBackend;
 
-const POOL_SLOTS: usize = 3;
+// 6-slot DMA-BUF ring guarantees Hyprland never overwrites a slot while `queue` (2) +
+// `vapostproc` + `last_buf` still hold a reference to an older slot.
+const POOL_SLOTS: usize = 6;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WlrootsProbe {
@@ -201,6 +203,7 @@ struct OutputRec {
 	y: i32,
 	width: i32,
 	height: i32,
+	refresh_mhz: i32,
 }
 
 struct ShmSlot {
@@ -311,30 +314,36 @@ impl BufferPool {
 		}
 	}
 
-	fn push_to_pipe(&self, idx: usize, pipe: &GstPipe) -> Result<(), String> {
+	fn push_to_pipe(&self, idx: usize, pipe: &GstPipe, pts_hint_ns: Option<u64>) -> Result<(), String> {
 		match self {
 			Self::Dmabuf { slots, .. } => {
 				let bo = &slots[idx].bo;
-				pipe.push_dmabuf(&DmabufFrame {
-					width: bo.width,
-					height: bo.height,
-					fourcc: bo.fourcc,
-					modifier: bo.modifier,
-					fds: bo.raw_fds(),
-					strides: bo.strides.clone(),
-					offsets: bo.offsets.clone(),
-					sizes: bo.sizes.clone(),
-				})
+				pipe.push_dmabuf_with_pts(
+					&DmabufFrame {
+						width: bo.width,
+						height: bo.height,
+						fourcc: bo.fourcc,
+						modifier: bo.modifier,
+						fds: bo.raw_fds(),
+						strides: bo.strides.clone(),
+						offsets: bo.offsets.clone(),
+						sizes: bo.sizes.clone(),
+					},
+					pts_hint_ns,
+				)
 			}
 			Self::Shm { slots } => {
 				let s = &slots[idx];
-				pipe.push_shm(&ShmFrame {
-					width: s.width,
-					height: s.height,
-					fourcc: s.fourcc,
-					stride: s.stride,
-					data: s.slice(),
-				})
+				pipe.push_shm_with_pts(
+					&ShmFrame {
+						width: s.width,
+						height: s.height,
+						fourcc: s.fourcc,
+						stride: s.stride,
+						data: s.slice(),
+					},
+					pts_hint_ns,
+				)
 			}
 		}
 	}
@@ -373,6 +382,7 @@ struct WlState {
 
 	ext_params: ExtSessionParams,
 	ext_frame_ready: bool,
+	ext_frame_pts_ns: Option<u64>,
 	ext_frame_failed: Option<ext_image_copy_capture_frame_v1::FailureReason>,
 
 	wlr_frame: WlrFrameParams,
@@ -427,7 +437,7 @@ fn run_wlroots_thread(
 	st.bind_xdg_outputs(&qh);
 	let _ = eq.roundtrip(&mut st);
 
-	let chosen_global = {
+	let (chosen_global, output_refresh_mhz) = {
 		let ordered = st.ordered_outputs();
 		if ordered.is_empty() {
 			let msg = "no Wayland wl_output found".to_string();
@@ -440,9 +450,10 @@ fn run_wlroots_thread(
 			picked = idx,
 			name = %ordered[idx].name,
 			pos = ?(ordered[idx].x, ordered[idx].y),
+			refresh_mhz = ordered[idx].refresh_mhz,
 			"wlroots: selected Wayland output"
 		);
-		ordered[idx].global_name
+		(ordered[idx].global_name, ordered[idx].refresh_mhz)
 	};
 	let output = st
 		.outputs
@@ -458,9 +469,9 @@ fn run_wlroots_thread(
 	let use_wlr = st.wlr_screencopy_mgr.is_some();
 
 	if use_ext {
-		run_ext_capture(&conn, &mut eq, &qh, &mut st, &output, cfg, encode_ms, stop, alive, tx)
+		run_ext_capture(&conn, &mut eq, &qh, &mut st, &output, output_refresh_mhz, cfg, encode_ms, stop, alive, tx)
 	} else if use_wlr {
-		run_wlr_screencopy(&conn, &mut eq, &qh, &mut st, &output, cfg, encode_ms, stop, alive, tx)
+		run_wlr_screencopy(&conn, &mut eq, &qh, &mut st, &output, output_refresh_mhz, cfg, encode_ms, stop, alive, tx)
 	} else {
 		let msg = "compositor exposes neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1"
 			.to_string();
@@ -476,6 +487,7 @@ fn run_ext_capture(
 	qh: &QueueHandle<WlState>,
 	st: &mut WlState,
 	output: &wl_output::WlOutput,
+	output_refresh_mhz: i32,
 	mut cfg: WlrootsConfig,
 	encode_ms: Option<EncodeMsFn>,
 	stop: Arc<AtomicBool>,
@@ -549,9 +561,13 @@ fn run_ext_capture(
 
 	let _ = tx.send(Ok((ActiveBackend::WlrootsExt, pipe.clone())));
 
-	let min_interval = pacing_min_interval(cfg.gst.fps);
+	let mut pacer = FramePacer::new(cfg.gst.fps, output_refresh_mhz);
 	let mut slot_idx = 0usize;
-	let mut last_emit: Option<Instant> = None;
+	let mut stats_at = Instant::now();
+	let mut stats_ready = 0u64;
+	let mut stats_pushed = 0u64;
+	let mut stats_paced_drops = 0u64;
+	let mut stats_enc_base = pipe.frames_encoded();
 
 	let mut cur_frame = submit_ext_frame(&session, &pool, slot_idx, qh, st.ext_params.width, st.ext_params.height);
 	let _ = conn.flush();
@@ -563,20 +579,44 @@ fn run_ext_capture(
 		}
 		if st.ext_frame_ready {
 			st.ext_frame_ready = false;
+			let pts_hint = st.ext_frame_pts_ns.take();
 			cur_frame.destroy();
+			stats_ready += 1;
 
-			let now = Instant::now();
-			let allow = last_emit.map_or(true, |prev| now.duration_since(prev) >= min_interval);
-			if allow {
-				if let Err(e) = pool.push_to_pipe(slot_idx, &pipe) {
-					tracing::warn!(err = %e, "wlroots ext: push frame failed");
-					break;
-				}
-				last_emit = Some(now);
-			}
+			// Re-arm the NEXT capture into the next ring slot and flush to Hyprland BEFORE
+			// pushing the completed slot to GStreamer, minimizing vblank turnaround latency.
+			let ready_slot = slot_idx;
 			slot_idx = (slot_idx + 1) % pool.len();
 			cur_frame = submit_ext_frame(&session, &pool, slot_idx, qh, st.ext_params.width, st.ext_params.height);
 			let _ = conn.flush();
+
+			if pacer.allow(Instant::now()) {
+				if let Err(e) = pool.push_to_pipe(ready_slot, &pipe, pts_hint) {
+					tracing::warn!(err = %e, "wlroots ext: push frame failed");
+					break;
+				}
+				stats_pushed += 1;
+			} else {
+				stats_paced_drops += 1;
+			}
+
+			if stats_at.elapsed() >= Duration::from_secs(2) {
+				let ms = stats_at.elapsed().as_millis() as u64;
+				let enc_now = pipe.frames_encoded();
+				tracing::info!(
+					window_ms = ms,
+					ready_frames = stats_ready,
+					pushed_frames = stats_pushed,
+					paced_drops = stats_paced_drops,
+					encoded_frames = enc_now.saturating_sub(stats_enc_base),
+					"wlroots ext capture throughput"
+				);
+				stats_at = Instant::now();
+				stats_ready = 0;
+				stats_pushed = 0;
+				stats_paced_drops = 0;
+				stats_enc_base = enc_now;
+			}
 			continue;
 		}
 		if let Some(reason) = st.ext_frame_failed.take() {
@@ -846,6 +886,7 @@ fn run_wlr_screencopy(
 	qh: &QueueHandle<WlState>,
 	st: &mut WlState,
 	output: &wl_output::WlOutput,
+	output_refresh_mhz: i32,
 	cfg: WlrootsConfig,
 	encode_ms: Option<EncodeMsFn>,
 	stop: Arc<AtomicBool>,
@@ -867,12 +908,11 @@ fn run_wlr_screencopy(
 	} else {
 		HashSet::new()
 	};
-	let min_interval = pacing_min_interval(cfg.gst.fps);
+	let mut pacer = FramePacer::new(cfg.gst.fps, output_refresh_mhz);
 	let mut pool: Option<(u32, u32, u32, BufferPool)> = None;
 	let mut dmabuf_disabled = false;
 	let mut slot_idx = 0usize;
 	let mut first_frame = true;
-	let mut last_emit: Option<Instant> = None;
 
 	while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) && pipe.is_alive() {
 		st.wlr_frame = WlrFrameParams::default();
@@ -971,15 +1011,12 @@ fn run_wlr_screencopy(
 			}
 		}
 		if st.wlr_frame.ready {
-			let now = Instant::now();
-			let allow = last_emit.map_or(true, |prev| now.duration_since(prev) >= min_interval);
-			if allow {
+			if pacer.allow(Instant::now()) {
 				let (_, _, _, ref p) = pool.as_ref().unwrap();
-				if let Err(e) = p.push_to_pipe(slot_idx, &pipe) {
+				if let Err(e) = p.push_to_pipe(slot_idx, &pipe, None) {
 					tracing::warn!(err = %e, "zwlr_screencopy push failed");
 					break;
 				}
-				last_emit = Some(now);
 			}
 			let len = pool.as_ref().unwrap().3.len();
 			slot_idx = (slot_idx + 1) % len;
@@ -990,11 +1027,50 @@ fn run_wlr_screencopy(
 	Ok(())
 }
 
-/// Pacing interval with 5 Hz jitter headroom so a 120.213 Hz monitor at `fps = 120` never drops
-/// frames from 15 µs vblank jitter, while higher-Hz panels still respect lower client FPS caps.
-pub(crate) fn pacing_min_interval(target_fps: u32) -> Duration {
-	let effective = target_fps.max(1).saturating_add(5);
-	Duration::from_nanos(1_000_000_000u64 / effective as u64)
+/// Phase-accumulating frame pacer that NEVER drops compositor vblanks when the requested
+/// `target_fps` matches or exceeds the monitor's refresh rate (e.g. 120 FPS on a 120.213 Hz
+/// panel), and absorbs ±2 ms Wayland arrival jitter when down-pacing (e.g. 60 FPS on 120 Hz).
+pub(crate) struct FramePacer {
+	interval: Option<Duration>,
+	next_due: Option<Instant>,
+}
+
+impl FramePacer {
+	pub(crate) fn new(target_fps: u32, output_refresh_mhz: i32) -> Self {
+		let target_mhz = (target_fps.max(1) as i64) * 1000;
+		// When target_fps is at or above the panel's refresh rate (within 3 Hz), the compositor's
+		// own vblank cadence IS the pacer — never drop frames due to inter-frame arrival jitter.
+		if output_refresh_mhz <= 0 || target_mhz + 3000 >= output_refresh_mhz as i64 {
+			return Self {
+				interval: None,
+				next_due: None,
+			};
+		}
+		Self {
+			interval: Some(Duration::from_nanos(1_000_000_000u64 / target_fps.max(1) as u64)),
+			next_due: None,
+		}
+	}
+
+	pub(crate) fn allow(&mut self, now: Instant) -> bool {
+		let Some(interval) = self.interval else {
+			return true;
+		};
+		// 2 ms early-arrival tolerance prevents jittery drops right before a phase tick.
+		let slack = Duration::from_millis(2);
+		match self.next_due {
+			None => {
+				self.next_due = Some(now + interval);
+				true
+			}
+			Some(due) if now + slack >= due => {
+				let next = due + interval;
+				self.next_due = Some(if next < now { now + interval } else { next });
+				true
+			}
+			Some(_) => false,
+		}
+	}
 }
 
 fn dispatch_poll(
@@ -1100,6 +1176,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
 						y: 0,
 						width: 0,
 						height: 0,
+						refresh_mhz: 0,
 					});
 				}
 				_ => {}
@@ -1126,11 +1203,12 @@ impl Dispatch<wl_output::WlOutput, u32> for WlState {
 					o.name = name;
 				}
 			}
-			wl_output::Event::Mode { flags, width, height, .. } => {
+			wl_output::Event::Mode { flags, width, height, refresh } => {
 				if let WEnum::Value(f) = flags {
 					if f.contains(wl_output::Mode::Current) {
 						o.width = width;
 						o.height = height;
+						o.refresh_mhz = refresh;
 					}
 				}
 			}
@@ -1215,8 +1293,16 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
 	) {
 		use ext_image_copy_capture_frame_v1::Event;
 		match event {
+			Event::PresentationTime { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+				let sec = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
+				state.ext_frame_pts_ns = Some(
+					sec.saturating_mul(1_000_000_000)
+						.saturating_add(tv_nsec as u64),
+				);
+			}
 			Event::Ready => state.ext_frame_ready = true,
 			Event::Failed { reason } => {
+				state.ext_frame_pts_ns = None;
 				state.ext_frame_failed = match reason {
 					WEnum::Value(r) => Some(r),
 					WEnum::Unknown(_) => Some(ext_image_copy_capture_frame_v1::FailureReason::Unknown),
@@ -1280,10 +1366,19 @@ mod tests {
 	use gstreamer as gst;
 
 	#[test]
-	fn pacing_interval_respects_120_213hz_panel() {
-		// 120.213 Hz = 8.318 ms period; must NOT be throttled when target_fps = 120.
-		let min_dt = pacing_min_interval(120);
-		assert!(min_dt < Duration::from_micros(8318));
+	fn pacing_never_drops_jittery_120_213hz_frames() {
+		let mut pacer = FramePacer::new(120, 120_213);
+		let t0 = Instant::now();
+		// Even with heavy jitter (7.0 ms gap), 120 FPS on 120.213 Hz must allow every vblank.
+		assert!(pacer.allow(t0));
+		assert!(pacer.allow(t0 + Duration::from_micros(7_000)));
+		assert!(pacer.allow(t0 + Duration::from_micros(15_000)));
+
+		// Down-pacing 60 FPS on a 120.213 Hz panel drops every other vblank cleanly.
+		let mut p60 = FramePacer::new(60, 120_213);
+		assert!(p60.allow(t0));
+		assert!(!p60.allow(t0 + Duration::from_micros(8_318)));
+		assert!(p60.allow(t0 + Duration::from_micros(16_636)));
 	}
 
 	#[test]
