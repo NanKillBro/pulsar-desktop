@@ -2622,10 +2622,22 @@ pub(super) fn make_on_stream(
 		#[cfg(target_os = "linux")]
 		if (pulsar_core::capture::is_wayland() && !super::mock_capture()) {
 			let slot = cap_slot.lock().unwrap();
-			if let (Some(cap), Some(prev)) = (slot.as_ref().filter(|_| !forced), last_wl_req.as_ref()) {
+			if let (Some(cap), Some(prev)) = (slot.as_ref().filter(|c| !forced && c.is_alive()), last_wl_req.as_ref()) {
+				let wl_window = matches!(
+					super::window_src::current_target(req.window_hwnd.or_else(|| *launched_hwnd.lock().unwrap())),
+					Some(super::window_src::Target::Portal)
+				);
 				let mut probe = prev.clone();
 				probe.bitrate_kbps = req.bitrate_kbps;
 				probe.loss_recovery = req.loss_recovery;
+				// Screen casts ignore req width/height and derive frame pacing from PipeWire;
+				// absorbing ABR rung changes avoids tearing down the portal and re-triggering
+				// compositor screen pickers (e.g. Hyprland xdph).
+				if !wl_window {
+					probe.width = req.width;
+					probe.height = req.height;
+					probe.fps = req.fps;
+				}
 				if probe == req {
 					// The pipeline is in-process now: apply the bitrate and the recovery mode
 					// LIVE on the running encoder (no restart, no portal churn).
@@ -3028,7 +3040,7 @@ pub(super) fn make_on_stream(
 			// (mpp/vaapi/nv hardware first, x264 terminal) honoring the request.
 			// Falls back to plain x264/H.264 when nothing probed (gst missing —
 			// the spawn then fails visibly, same as the old hardcoded pipeline).
-			let enc_pref = if req.encoder.is_empty() {
+			let enc_pref = if req.encoder.is_empty() || req.encoder.eq_ignore_ascii_case("auto") {
 				cfg.encoder.clone()
 			} else {
 				req.encoder.clone()
@@ -3546,7 +3558,7 @@ pub(super) fn make_on_stream(
 		// The viewer picks the encoder live from the session menu (sent in the
 		// stream request); an empty request falls back to the host's own setting.
 		// `resolve` still degrades gracefully if this host lacks that encoder.
-		let enc_pref = if req.encoder.is_empty() {
+		let enc_pref = if req.encoder.is_empty() || req.encoder.eq_ignore_ascii_case("auto") {
 			cfg.encoder.clone()
 		} else {
 			req.encoder.clone()
